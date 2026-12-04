@@ -24,6 +24,12 @@ SIG_ALG = "sha256"
 HEX_LEN = 32
 MAX_INDEX = 32
 DIGITS = "0123456789abcdef"
+URLSAFE_B64 = set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+)
+STD_B64 = set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
 BINDINGS = {
     "redirect": {"max_sessions": 8, "max_bytes": 512, "padded": False},
     "post": {"max_sessions": 4, "max_bytes": 1024, "padded": True},
@@ -63,8 +69,43 @@ def _canonical(values):
     return "&".join("%s=%s" % (name, values[name]) for name in SIGNED)
 
 
+def _encode_token(raw, entry):
+    """Encode the five-segment payload with the channel's base64 profile."""
+    if entry["padded"]:
+        # Form/POST channel: standard alphabet, '=' padding retained.
+        return base64.b64encode(raw).decode("ascii")
+    # Redirect channel: url-safe alphabet with the '=' padding stripped.
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_token(token, entry):
+    """Decode a channel token, refusing the other channel's wire shape."""
+    if entry["padded"]:
+        if len(token) % 4 != 0:
+            raise ValueError(ERROR)
+        body = token.rstrip("=")
+        pad = token[len(body):]
+        if not body or len(pad) > 2 or any(char != "=" for char in pad):
+            raise ValueError(ERROR)
+        if any(char not in STD_B64 for char in body):
+            raise ValueError(ERROR)
+        return base64.b64decode(token, validate=True)
+    # Redirect: url-safe alphabet and no padding characters at all.
+    if "=" in token or len(token) % 4 == 1:
+        raise ValueError(ERROR)
+    if any(char not in URLSAFE_B64 for char in token):
+        raise ValueError(ERROR)
+    return base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+
+
 def _payload(request, entry):
-    ids = [_text(item, MAX_INDEX, "|,") for item in request["sessions"]]
+    try:
+        raw_indices = list(request["sessions"])
+    except TypeError as exc:
+        raise ValueError(ERROR) from exc
+    # Canonical index segment: validate every index, de-duplicate and sort
+    # ascending before joining with commas.
+    ids = sorted({_text(item, MAX_INDEX, "|,") for item in raw_indices})
     if not 1 <= len(ids) <= entry["max_sessions"]:
         raise ValueError(ERROR)
     head = [
@@ -113,7 +154,7 @@ def _reject(result, stage, reason):
 
 def binding_profile(binding=DEFAULT_BINDING):
     """Report the payload budget and signature width a binding uses."""
-    entry = BINDINGS[DEFAULT_BINDING]
+    entry = _binding(binding)
     return {
         "binding": binding,
         "max_sessions": entry["max_sessions"],
@@ -129,14 +170,16 @@ def pack_request(request, binding=DEFAULT_BINDING):
     raw = _payload(request, entry)
     if len(raw) > entry["max_bytes"]:
         raise ValueError(ERROR)
-    token = base64.b64encode(raw).decode("ascii")
+    token = _encode_token(raw, entry)
     values = {
         "SAMLRequest": token,
         "RelayState": _text(request["relay"], 64, "&"),
         "SigAlg": SIG_ALG,
     }
     values["Signature"] = _sign(request["key"], _canonical(values))
-    return "&".join("%s=%s" % (name, values[name]) for name in sorted(values))
+    # Parameters always travel in the fixed order; the signature covers the
+    # first three segments joined by a single ampersand.
+    return "&".join("%s=%s" % (name, values[name]) for name in PARAMS)
 
 
 def unpack_request(text, binding=DEFAULT_BINDING):
@@ -151,21 +194,26 @@ def unpack_request(text, binding=DEFAULT_BINDING):
             raise ValueError(ERROR)
         name, _, value = part.partition("=")
         if not name or not value or name in values:
+            # Empty name/value or a repeated parameter is a format error.
             raise ValueError(ERROR)
         names.append(name)
         values[name] = value
+    # The four parameters must appear in the fixed order: a shuffle, a
+    # duplicate, an extra parameter or a missing one all fail here.
+    if names != list(PARAMS):
+        raise ValueError(ERROR)
     if values["SigAlg"] != SIG_ALG:
         raise ValueError(ERROR)
-    token = values["SAMLRequest"]
-    try:
-        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
-        raise ValueError(ERROR) from exc
-    ident, sp, idp, issued, ids = _parse_payload(raw, entry)
-    relay = _text(values["RelayState"], 64, "&")
     signature = values["Signature"]
     if len(signature) != HEX_LEN or any(char not in DIGITS for char in signature):
         raise ValueError(ERROR)
+    token = values["SAMLRequest"]
+    try:
+        raw = _decode_token(token, entry)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(ERROR) from exc
+    ident, sp, idp, issued, ids = _parse_payload(raw, entry)
+    relay = _text(values["RelayState"], 64, "&")
     return {
         "id": ident,
         "sp": sp,
@@ -206,7 +254,7 @@ def begin(session, packet, policy=DEFAULT_POLICY):
         state["reason"] = "unknown_session"
         state["stages"] = ["parse", "bind"]
         return state
-    if packet["issued"] >= int(session["expires"]):
+    if packet["issued"] > int(session["expires"]):
         state["state"] = "rejected"
         state["reason"] = "expired"
         state["stages"] = ["parse", "bind"]
@@ -220,6 +268,8 @@ def verify_response(state, response, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     state = dict(state)
     state["policy"] = policy
+    if not isinstance(response, dict):
+        return _reject(state, "sign", "malformed_response")
     for field in ("request_id", "issuer", "status", "sessions", "signature"):
         if field not in response:
             return _reject(state, "sign", "malformed_response")
@@ -233,17 +283,27 @@ def verify_response(state, response, policy=DEFAULT_POLICY):
         return _reject(state, "sign", "malformed_response")
     if not indices:
         return _reject(state, "sign", "malformed_response")
-    canonical = "|".join([ident, issuer, status, ",".join(indices)])
+    # The digest covers de-duplicated, ascending indices joined by commas;
+    # the writing order of the response list therefore cannot change result.
+    acknowledged = sorted(set(indices))
+    canonical = "|".join([ident, issuer, status, ",".join(acknowledged)])
     if not hmac.compare_digest(_sign(state["key"], canonical), signature):
         return _reject(state, "sign", "signature_mismatch")
     if issuer != state["idp"]:
         return _reject(state, "status", "issuer_mismatch")
-    if any(item not in state["sessions"] for item in indices):
+    if any(item not in state["sessions"] for item in acknowledged):
         return _reject(state, "status", "unknown_acknowledged")
-    if not status.startswith(STATUS_PREFIX):
+    # Only the exact Success value is accepted outright; PartialLogout is a
+    # distinct status that the relaxed policy may honour, and nothing else
+    # (including other statuses sharing the prefix) is recognised.
+    if status == STATUS_OK:
+        pass
+    elif status == STATUS_PARTIAL and policy == "relaxed":
+        pass
+    else:
         return _reject(state, "status", "status_refused")
     state["status"] = status
-    state["acknowledged"] = sorted(set(indices))
+    state["acknowledged"] = acknowledged
     state["state"] = "signed"
     state["stage"] = "status"
     state["stages"] = list(STAGES[: STAGES.index("status") + 1])
@@ -251,11 +311,12 @@ def verify_response(state, response, policy=DEFAULT_POLICY):
 
 
 def settle(state):
-    """Close every index the request named and report the count."""
+    """Close exactly the indices the verified response acknowledged."""
     state = dict(state)
     if state["state"] != "signed":
         return state
-    state["closed"] = sorted(set(state["sessions"]))
+    acknowledged = state.get("acknowledged", state["sessions"])
+    state["closed"] = sorted(set(acknowledged))
     state["count"] = len(state["closed"])
     state["state"] = "accepted"
     state["stage"] = "settle"
@@ -287,6 +348,13 @@ def run_logout(session, text, response, binding=DEFAULT_BINDING, policy=DEFAULT_
     if state["state"] != "open":
         return _reject(result, "bind", state["reason"])
     result["sessions"] = list(state["sessions"])
+    # The request signature covers exactly the first three wire segments
+    # (SAMLRequest, RelayState, SigAlg) joined by one ampersand.
+    request_canonical = "&".join(text.split("&")[: len(SIGNED)])
+    if not hmac.compare_digest(
+        _sign(state["key"], request_canonical), packet["signature"]
+    ):
+        return _reject(result, "sign", "signature_mismatch")
     signed = verify_response(state, response, policy)
     if signed["state"] != "signed":
         return _reject(result, signed["stage"], signed["reason"])
